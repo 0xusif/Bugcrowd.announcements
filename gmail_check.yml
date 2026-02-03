@@ -1,0 +1,97 @@
+name: Gmail → Discord Notifier
+
+on:
+  schedule:
+    # Runs every 5 minutes (cron uses UTC).
+    # GitHub Actions minimum interval is 5 minutes.
+    - cron: "*/5 * * * *"
+
+  # Allows you to trigger the workflow manually from the Actions tab
+  # while you're testing — extremely useful during initial setup.
+  workflow_dispatch:
+
+jobs:
+  check-gmail:
+    runs-on: ubuntu-latest
+
+    steps:
+      # -----------------------------------------------------------------------
+      # 1. Checkout the repo so the runner has access to our Python script.
+      # -----------------------------------------------------------------------
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # -----------------------------------------------------------------------
+      # 2. Set up Python 3.12 on the runner.
+      # -----------------------------------------------------------------------
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # -----------------------------------------------------------------------
+      # 3. Install the two dependencies we actually need:
+      #      • google-auth          – handles OAuth2 token refresh from the
+      #                               service-account JSON key.
+      #      • google-api-python-client – the official Gmail REST API wrapper.
+      #    Everything else (requests for the Discord POST, json, base64, etc.)
+      #    is in the Python standard library.
+      # -----------------------------------------------------------------------
+      - name: Install dependencies
+        run: pip install google-auth google-api-python-client requests
+
+      # -----------------------------------------------------------------------
+      # 4. Run the main script.
+      #    Secrets are injected as environment variables so the Python code
+      #    can read them with os.environ — nothing ever touches disk in plain
+      #    text.  See .env.example for the full list of required secrets.
+      # -----------------------------------------------------------------------
+      - name: Run Gmail checker
+        env:
+          # --- Google OAuth2 (service account) --------------------------------
+          # The entire contents of your service-account JSON key file,
+          # stored as a single GitHub Secret called GOOGLE_SERVICE_ACCOUNT_JSON.
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+
+          # --- Discord --------------------------------------------------------
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+
+          # --- App config -----------------------------------------------------
+          TARGET_SENDER_EMAIL: ${{ secrets.TARGET_SENDER_EMAIL }}
+
+          # Path inside the repo where we persist the set of processed message
+          # IDs between runs.  This file is committed back to the repo after
+          # every successful run (see the next step).
+          PROCESSED_IDS_FILE: "processed_ids.json"
+
+        run: python check_gmail.py
+
+      # -----------------------------------------------------------------------
+      # 5. Commit the updated processed_ids.json back to the default branch.
+      #    This is how state persists between runs — GitHub Actions runners are
+      #    ephemeral (destroyed after every job), so we store the file in the
+      #    repo itself.
+      #
+      #    Why github-actions[bot]?
+      #    Commits made with the default GITHUB_TOKEN under the
+      #    github-actions[bot] identity do NOT re-trigger cron workflows,
+      #    which prevents an infinite commit → trigger loop.
+      # -----------------------------------------------------------------------
+      - name: Commit updated processed IDs
+        run: |
+          # Configure git identity for the runner.
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.name  "github-actions[bot]"
+
+          # Stage only the IDs file.
+          git add processed_ids.json
+
+          # Conditional commit: `git diff --cached --quiet` exits 0 when there
+          # is NOTHING staged (i.e. the file didn't change).  If it exits 0 we
+          # skip the commit entirely — avoids noisy "nothing to commit" errors.
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update processed Gmail message IDs"
+            git push origin ${{ github.ref }}
+          else
+            echo "processed_ids.json unchanged — skipping commit."
+          fi
